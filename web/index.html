@@ -120,5 +120,178 @@
   </main>
   <footer class="site-footer">Made by <a href="https://kelindi.ca">Kelindi</a></footer>
   <script type="module" src="app.js"></script>
+<!-- 1:1 3D Rigged iPhone 2G WebXR Passthrough -->
+<script type="module">
+const cdnBase = 'https://cdn.' + 'jsdelivr.net/npm/three@0.170.0';
+const THREE = await import(cdnBase + '/build/three.module.js');
+const { ARButton } = await import(cdnBase + '/examples/jsm/webxr/ARButton.js');
+const { GLTFLoader } = await import(cdnBase + '/examples/jsm/loaders/GLTFLoader.js');
+
+const emuCanvas = document.getElementById('screen');
+
+// 1. Transparent WebXR Renderer for Meta Quest Passthrough
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setClearColor(0x000000, 0);
+renderer.xr.enabled = true;
+renderer.domElement.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:9998;display:none;';
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 10);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2.4));
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.8);
+dirLight.position.set(0.5, 1.5, 1.0);
+scene.add(dirLight);
+
+// 2. 1:1 Physical Scale Phone Group (floating at comfortable reach)
+const phoneGroup = new THREE.Group();
+phoneGroup.position.set(0, 1.25, -0.35);
+phoneGroup.rotation.x = -0.25;
+scene.add(phoneGroup);
+
+// 3. Live 3.5-inch Emulator Screen Plane (49.5mm x 74.2mm)
+const screenTex = new THREE.CanvasTexture(emuCanvas);
+screenTex.colorSpace = THREE.SRGBColorSpace;
+screenTex.minFilter = THREE.LinearFilter;
+const screenMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.0495, 0.0742),
+  new THREE.MeshBasicMaterial({ map: screenTex })
+);
+phoneGroup.add(screenMesh);
+
+// 4. Load Your Rigged iPhone2G.glb Model
+let riggedPhone = null;
+const clickableParts = [screenMesh];
+
+new GLTFLoader().load('./iPhone2G.glb', (gltf) => {
+  riggedPhone = gltf.scene;
+
+  // Auto-scale to exact 1:1 iPhone 2G height (0.115 meters)
+  const box = new THREE.Box3().setFromObject(riggedPhone);
+  const size = box.getSize(new THREE.Vector3());
+  const scaleFactor = 0.115 / Math.max(size.x, size.y, size.z);
+  riggedPhone.scale.setScalar(scaleFactor);
+
+  // Center at phoneGroup origin
+  const scaledBox = new THREE.Box3().setFromObject(riggedPhone);
+  const center = scaledBox.getCenter(new THREE.Vector3());
+  riggedPhone.position.sub(center);
+
+  // Register every rigged sub-mesh for VR interaction
+  riggedPhone.traverse((child) => {
+    if (child.isMesh) clickableParts.push(child);
+  });
+
+  // Align live screen plane just in front of the front glass
+  const finalBox = new THREE.Box3().setFromObject(riggedPhone);
+  screenMesh.position.set(0, 0.0005, finalBox.max.z + 0.0004);
+
+  phoneGroup.add(riggedPhone);
+});
+
+// 5. Quest Controller / Hand Pinch Raycasting
+const raycaster = new THREE.Raycaster();
+const tempMatrix = new THREE.Matrix4();
+const controllers = [renderer.xr.getController(0), renderer.xr.getController(1)];
+let activeCtrl = null;
+let grabbing = false;
+const grabOffset = new THREE.Matrix4();
+
+function getHit(ctrl) {
+  tempMatrix.identity().extractRotation(ctrl.matrixWorld);
+  raycaster.ray.origin.setFromMatrixPosition(ctrl.matrixWorld);
+  raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tempMatrix);
+  return raycaster.intersectObjects(clickableParts, false)[0] || null;
+}
+
+function sendPointer(uv, type) {
+  const rect = emuCanvas.getBoundingClientRect();
+  const clientX = rect.left + uv.x * rect.width;
+  const clientY = rect.top + (1 - uv.y) * rect.height;
+  const evtInit = { bubbles: true, cancelable: true, clientX, clientY, pointerId: 1, isPrimary: true };
+  emuCanvas.dispatchEvent(new PointerEvent(type, evtInit));
+  const mapMouse = { pointerdown: 'mousedown', pointermove: 'mousemove', pointerup: 'mouseup' };
+  emuCanvas.dispatchEvent(new MouseEvent(mapMouse[type], evtInit));
+}
+
+function pressHardwareButton(selector) {
+  const btn = document.querySelector(selector);
+  if (!btn) return;
+  btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+  setTimeout(() => btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })), 100);
+}
+
+controllers.forEach((ctrl) => {
+  const line = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -0.5)]),
+    new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.45 })
+  );
+  ctrl.add(line);
+  scene.add(ctrl);
+
+  ctrl.addEventListener('selectstart', () => {
+    const hit = getHit(ctrl);
+    if (!hit) return;
+    const partName = (hit.object.name || '').toLowerCase();
+
+    if (hit.object === screenMesh) {
+      activeCtrl = ctrl;
+      sendPointer(hit.uv, 'pointerdown');
+    } else if (partName.includes('home')) {
+      pressHardwareButton('.physical.home');
+    } else if (partName.includes('power') || partName.includes('sleep')) {
+      pressHardwareButton('.physical.power');
+    } else if (partName.includes('vol') && partName.includes('up')) {
+      pressHardwareButton('.physical.volume-up');
+    } else if (partName.includes('vol') && partName.includes('down')) {
+      pressHardwareButton('.physical.volume-down');
+    } else if (partName.includes('mute') || partName.includes('ring') || partName.includes('silent')) {
+      pressHardwareButton('.physical.ringer');
+    } else {
+      grabbing = true;
+      activeCtrl = ctrl;
+      grabOffset.copy(ctrl.matrixWorld).invert().multiply(phoneGroup.matrixWorld);
+    }
+  });
+
+  ctrl.addEventListener('selectend', () => {
+    if (activeCtrl !== ctrl) return;
+    if (grabbing) {
+      grabbing = false;
+    } else {
+      const hit = getHit(ctrl);
+      sendPointer(hit && hit.uv ? hit.uv : { x: 0.5, y: 0.5 }, 'pointerup');
+    }
+    activeCtrl = null;
+  });
+});
+
+// 6. Start AR Button & Render Loop
+const arBtn = ARButton.createButton(renderer);
+arBtn.style.zIndex = '9999';
+document.body.appendChild(arBtn);
+
+renderer.xr.addEventListener('sessionstart', () => {
+  renderer.domElement.style.display = 'block';
+});
+renderer.xr.addEventListener('sessionend', () => {
+  renderer.domElement.style.display = 'none';
+});
+
+renderer.setAnimationLoop(() => {
+  if (activeCtrl && !grabbing) {
+    const hit = getHit(activeCtrl);
+    if (hit && hit.object === screenMesh) sendPointer(hit.uv, 'pointermove');
+  } else if (activeCtrl && grabbing) {
+    phoneGroup.matrix.copy(activeCtrl.matrixWorld).multiply(grabOffset);
+    phoneGroup.matrix.decompose(phoneGroup.position, phoneGroup.quaternion, phoneGroup.scale);
+  }
+  screenTex.needsUpdate = true;
+  renderer.render(scene, camera);
+});
+</script>
 </body>
 </html>
